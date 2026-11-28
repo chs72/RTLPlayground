@@ -1,0 +1,230 @@
+name: 同步上游并编译固件
+
+on:
+  schedule:
+    # 每 3 小时的第 55 分检查上游更新 (上海时区: 00:55/03:55/06:55/09:55/12:55/15:55/18:55/21:55)
+    - cron: '55 */3 * * *'
+      timezone: 'Asia/Shanghai'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '编译目标机型'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - RUIYING_RY_4GT_2SX
+          - RUIYING_RY_8GT_1SX
+      force_build:
+        description: '即使上游没有更新也强制编译'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: sync-and-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: 同步上游 (RTLPlayground/firmware)
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      commit_sha: ${{ steps.sync.outputs.commit_sha }}
+      commit_short: ${{ steps.sync.outputs.commit_short }}
+
+    steps:
+      - name: 检出 Fork 仓库
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          # 如上游修改了 .github/workflows/ 下文件，需在仓库 Secrets 中配置带 repo + workflow 权限的 SYNC_PAT
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: 拉取并变基上游 main 分支
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/RTLPlayground/firmware.git
+          git fetch upstream main
+
+          AHEAD=$(git rev-list --count HEAD..upstream/main)
+          echo "上游领先提交数: ${AHEAD}"
+
+          if [ "${AHEAD}" -gt 0 ]; then
+            git rebase upstream/main
+            git push --force-with-lease origin HEAD:main
+            gh workflow disable build.yml || true
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          SHA=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short HEAD)
+          echo "commit_sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "commit_short=${SHORT}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: 编译固件 (${{ inputs.target || 'all' }})
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_build)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    env:
+      TARGET: ${{ inputs.target || 'all' }}
+
+    steps:
+      - name: 安装编译依赖
+        run: |
+          apt-get update
+          apt-get install -y \
+            make \
+            gcc \
+            g++ \
+            pkg-config \
+            bison \
+            flex \
+            libboost-dev \
+            patch \
+            bzip2 \
+            curl \
+            ca-certificates \
+            xxd \
+            jq \
+            python-is-python3 \
+            libjson-c-dev \
+            zlib1g-dev \
+            git
+
+      - name: 检出同步后的提交
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: 缓存带补丁的 SDCC 工具链
+        uses: actions/cache@v5
+        with:
+          path: toolchain
+          key: sdcc-${{ hashFiles('sdcc/*') }}
+
+      - name: 准备编译环境
+        id: prep
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          BUILD_DATE=$(TZ=UTC-8 date +"%Y-%m-%d %H:%M:%S")
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: 编译 RUIYING_RY_4GT_2SX
+        id: build_4gt_2sx
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_4GT_2SX'
+        run: |
+          MACHINE="RUIYING_RY_4GT_2SX"
+          CONFIG_FILE="config-RY-4GT-2SX.txt"
+          make MACHINE="${MACHINE}" CONFIG="${CONFIG_FILE}" BUILD_DATE="${{ steps.prep.outputs.build_date }}"
+          BIN_PATH=""
+          for f in "output/${MACHINE}/"*.bin; do
+            BIN_PATH="$f"
+            break
+          done
+          BIN_NAME=$(basename "${BIN_PATH}")
+          SHA_FILE="output/${MACHINE}/SHA256SUMS-${MACHINE}-${{ needs.sync.outputs.commit_short }}.txt"
+          ls -lh "${BIN_PATH}"
+          sha256sum "${BIN_PATH}" > "${SHA_FILE}"
+          cat "${SHA_FILE}"
+          {
+            echo "bin_path=${BIN_PATH}"
+            echo "bin_name=${BIN_NAME}"
+            echo "sha_path=${SHA_FILE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 上传 RUIYING_RY_4GT_2SX 固件
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_4GT_2SX'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build_4gt_2sx.outputs.bin_name }}
+          path: ${{ steps.build_4gt_2sx.outputs.bin_path }}
+          archive: false
+          retention-days: 30
+
+      - name: 上传 RUIYING_RY_4GT_2SX 校验文件
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_4GT_2SX'
+        uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS-RUIYING_RY_4GT_2SX-${{ needs.sync.outputs.commit_short }}.txt
+          path: ${{ steps.build_4gt_2sx.outputs.sha_path }}
+          archive: false
+          retention-days: 30
+
+      - name: 编译 RUIYING_RY_8GT_1SX
+        id: build_8gt_1sx
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_8GT_1SX'
+        run: |
+          MACHINE="RUIYING_RY_8GT_1SX"
+          CONFIG_FILE="config-RY-8GT-1SX.txt"
+          make MACHINE="${MACHINE}" CONFIG="${CONFIG_FILE}" BUILD_DATE="${{ steps.prep.outputs.build_date }}"
+          BIN_PATH=""
+          for f in "output/${MACHINE}/"*.bin; do
+            BIN_PATH="$f"
+            break
+          done
+          BIN_NAME=$(basename "${BIN_PATH}")
+          SHA_FILE="output/${MACHINE}/SHA256SUMS-${MACHINE}-${{ needs.sync.outputs.commit_short }}.txt"
+          ls -lh "${BIN_PATH}"
+          sha256sum "${BIN_PATH}" > "${SHA_FILE}"
+          cat "${SHA_FILE}"
+          {
+            echo "bin_path=${BIN_PATH}"
+            echo "bin_name=${BIN_NAME}"
+            echo "sha_path=${SHA_FILE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 上传 RUIYING_RY_8GT_1SX 固件
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_8GT_1SX'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build_8gt_1sx.outputs.bin_name }}
+          path: ${{ steps.build_8gt_1sx.outputs.bin_path }}
+          archive: false
+          retention-days: 30
+
+      - name: 上传 RUIYING_RY_8GT_1SX 校验文件
+        if: env.TARGET == 'all' || env.TARGET == 'RUIYING_RY_8GT_1SX'
+        uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS-RUIYING_RY_8GT_1SX-${{ needs.sync.outputs.commit_short }}.txt
+          path: ${{ steps.build_8gt_1sx.outputs.sha_path }}
+          archive: false
+          retention-days: 30
+
+      - name: 生成编译摘要
+        run: |
+          {
+            echo "### 固件编译完成"
+            echo ""
+            echo "- **编译目标**: \`${TARGET}\`"
+            echo "- **提交版本**: \`${{ needs.sync.outputs.commit_short }}\`"
+            echo "- **构建时间 (UTC+8)**: \`${{ steps.prep.outputs.build_date }}\`"
+            echo "- **上游同步**: \`${{ needs.sync.outputs.updated }}\`"
+            echo ""
+            echo '```'
+            for m in RUIYING_RY_4GT_2SX RUIYING_RY_8GT_1SX; do
+              f="output/${m}/SHA256SUMS-${m}-${{ needs.sync.outputs.commit_short }}.txt"
+              if [ -f "${f}" ]; then
+                cat "${f}"
+              fi
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
